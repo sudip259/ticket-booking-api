@@ -47,7 +47,6 @@ The goal is a working end-to-end app where users can see ticket availability and
 | BullMQ | Background booking expiration |
 | Docker Compose | Local development |
 | Swagger | API documentation |
-| Jest | Backend tests |
 
 ### 2.1 Ticket Catalog and Inventory
 
@@ -190,9 +189,9 @@ If you use Next.js server-side rendering, deploy the Next.js app separately on E
 | Maximum tasks | 30 |
 | Scaling | CPU, memory, and request load |
 
-Spread the API instances across three Availability Zones.
+I recommend spreading the API instances across three Availability Zones.
 
-Use ALB health checks to take unhealthy instances out of rotation, and configure ECS auto scaling to add tasks during traffic spikes.
+I recommend using ALB health checks to take unhealthy instances out of rotation and configuring ECS auto scaling to add tasks during traffic spikes.
 
 Six tasks is just a baseline. The real number should come from realistic load testing.
 
@@ -227,7 +226,7 @@ Availability data can come from Redis or the primary database, depending on how 
 
 Every final inventory reservation decision must happen on the primary database.
 
-Do not spread inventory writes across separate writable databases unless you have a proper plan for keeping them consistent.
+I recommend keeping inventory writes on one authoritative database unless you have a well-defined strategy for maintaining consistency across writable databases.
 
 ### 3.4 Redis and Background Workers
 
@@ -247,9 +246,9 @@ Do not spread inventory writes across separate writable databases unless you hav
 | Worker CPU | 1 vCPU |
 | Worker memory | 2 GB |
 
-Scale workers based on queue depth and how long jobs take to process.
+I recommend scaling workers based on queue depth and job processing time.
 
-To make expiration scheduling more reliable, use durable job scheduling, retries, idempotent workers, and the transactional outbox pattern.
+I recommend using durable job scheduling, retries, idempotent workers, and the transactional outbox pattern to make expiration scheduling more reliable.
 
 ### 3.5 Global Traffic and Availability
 
@@ -260,9 +259,9 @@ To make expiration scheduling more reliable, use durable job scheduling, retries
 - **Amazon Route 53:** DNS routing and health checks.
 - **Multi-AZ ECS and RDS:** Keeps the app running through infrastructure failures.
 
-Start with one authoritative application and database region, and serve static content globally.
+I recommend starting with one authoritative application and database region while serving static content globally.
 
-If you move to multiple regions later, you will need a clear plan for which region owns which inventory. Inventory writes still have to stay consistent.
+If you decide to move to multiple regions later, I recommend defining clearly which region owns each inventory. Inventory writes will still need to remain consistent.
 
 ### 3.6 Security and Monitoring
 
@@ -292,7 +291,7 @@ Things to monitor:
 - Amazon S3 for extra backup storage.
 - AWS Backup for central backup policies.
 
-Set recovery point objectives (RPO) and recovery time objectives (RTO), and test restores and disaster recovery regularly.
+I recommend defining recovery point objectives (RPO) and recovery time objectives (RTO), and regularly testing database restores and disaster recovery procedures.
 
 ### 3.8 Meeting the Non-Functional Requirements
 
@@ -316,14 +315,14 @@ The current local setup does not reach this target, and it is not measured.
 
 The scaling plan is:
 
-- Scale ECS API instances horizontally.
-- Use CloudFront for global static asset delivery.
-- Use Redis for reads that can be cached.
-- Use PostgreSQL read replicas for read-heavy work that can tolerate it.
-- Send everything that changes inventory to the primary database.
-- Run BullMQ workers independently.
-- Use RDS Proxy and controlled connection pooling.
-- Run load tests to confirm capacity and find bottlenecks.
+- I recommend scaling ECS API instances horizontally.
+- I recommend using CloudFront for global static asset delivery.
+- I recommend using Redis for reads that are safe to cache.
+- I recommend using PostgreSQL read replicas for read-heavy workloads that can tolerate replication lag.
+- I recommend sending all inventory-changing operations to the primary database.
+- I recommend running BullMQ workers independently from the API instances.
+- I recommend using RDS Proxy and controlled connection pooling.
+- I recommend running load tests to validate capacity and identify bottlenecks.
 
 The instance counts are starting assumptions, not proven capacity.
 
@@ -331,14 +330,14 @@ The instance counts are starting assumptions, not proven capacity.
 
 Things that should help:
 
-- Keep PostgreSQL transactions short.
-- Use atomic inventory updates.
-- Add the right database indexes.
-- Use connection pooling.
-- Keep the API and database in the same region.
-- Move non-critical work to background workers.
-- Cache reads where it is safe.
-- Watch for lock contention and long transactions.
+- I recommend keeping PostgreSQL transactions short.
+- I recommend using atomic inventory updates.
+- I recommend adding appropriate database indexes.
+- I recommend using connection pooling.
+- I recommend keeping the API and database in the same region.
+- I recommend moving non-critical work to background workers.
+- I recommend caching reads where it is safe.
+- I recommend monitoring lock contention and long-running transactions.
 
 The 500ms target has to be checked with load tests that simulate realistic concurrent booking traffic.
 
@@ -402,8 +401,9 @@ cd ticket-booking-ui
 cp .env.example .env
 ```
 
+Then start the frontend:
+
 ```bash
-cd ticket-booking-ui
 docker compose up -d
 ```
 
@@ -433,4 +433,3 @@ Check each Makefile for what the commands actually run.
 
 ---
 
-**Implementation scope:** The app covers the core booking flow, inventory consistency, idempotency, simulated payments, and automatic expiration. The high-availability setup, global infrastructure, and large-scale capacity described above are recommendations only. They have not been deployed or load-tested.
