@@ -62,6 +62,7 @@ export class BookingsRepository {
       },
     });
   }
+  
   updateStatus(
     id: string,
     currentStatus: BookingStatus,

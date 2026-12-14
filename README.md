@@ -1,432 +1,436 @@
 # Concert Ticket Booking System
 
-A concert ticket booking application built with **Next.js/React, TypeScript, NestJS, PostgreSQL, Prisma, Redis, and BullMQ**.
-
-The application supports ticket availability, booking creation, idempotent requests, simulated payments, and automatic booking expiration.
+A full-stack concert ticket booking app built with Next.js, React, TypeScript, NestJS, PostgreSQL, Prisma, Redis, and BullMQ.
 
 ## 1. System Requirements
 
-The application is designed to meet the following assignment requirements.
+The goal is a working end-to-end app where users can see ticket availability and book tickets in several categories, without two people ever booking the same remaining inventory at the same time.
 
 ### Functional Requirements
 
-- Build an end-to-end concert ticket booking application.
-- Use React with TypeScript for the frontend.
-- Use Node.js with TypeScript for the backend.
-- Prevent double-booking and ticket overbooking, including under concurrent requests.
-- Support users accessing the application from different countries.
-- Display available tickets and their prices.
-- Allow users to book one or more tickets from different ticket categories.
-- Provide a clean and functional user interface.
-- Users can be mocked; user management and authentication logic are not required.
-
-### Ticket Categories
-
-| Ticket Type | Price |
-|---|---:|
-| VIP | $100 |
-| Front Row | $50 |
-| GA | $10 |
-
-All prices are displayed in USD.
+- **Ticket catalog and tiers:** Three ticket categories:
+  - VIP: $100
+  - Front Row: $50
+  - General Admission (GA): $10
+- **Availability:** Show how many tickets are left in each category.
+- **Booking:** Let users book one or more tickets across different categories in one booking.
+- **No double-booking:** If two users try to grab the same remaining tickets at once, only one should succeed.
+- **Global users:** Users can access the app from any country. Prices are shown in USD.
 
 ### Non-Functional Requirements
 
-- **Availability:** Design for a 99.99% availability target.
-- **Scalability:** Support a system design suitable for approximately 1 million daily active users and peak traffic of around 50,000 concurrent users.
-- **Performance:** Target a booking API response time of less than 500 ms at p95.
-- **Concurrency:** Prevent overselling when multiple users attempt to reserve the same ticket inventory.
-- **Reliability:** Handle retries and failures without accidentally creating duplicate bookings or payments.
+- **Availability:** The production target is 99.99% availability. High availability and multi-region setups are covered as recommendations only. They are not implemented.
+- **Scale:** Designed with roughly 1,000,000 daily active users and 50,000 peak concurrent users in mind.
+- **Performance:** The booking API should have a p95 latency under 500ms at expected load.
 
-The availability, scalability, and performance figures are design targets. They are not claims that the current local development setup has been load-tested against those targets.
+### Constraints
 
-## 2. Technology Stack
+- **Frontend:** React + TypeScript (built with Next.js).
+- **Backend:** Node.js + TypeScript (built with NestJS).
+- **Database:** A transactional database (PostgreSQL).
+- **Payments:** Simulated. Payments succeed or fail on demand, and there is no real payment provider.
+- **Authentication:** Not required. Users are mocked.
+- **Consistency:** Booking and inventory operations must stay consistent under concurrent requests.
+
+## 2. Implementation (What Is Done)
+
+### Technology Stack
 
 | Technology | Purpose |
 |---|---|
-| Next.js / React | Frontend application |
-| TypeScript | Type safety |
+| Next.js / React | Frontend |
+| TypeScript | Language for the whole app |
 | NestJS | Backend API |
-| PostgreSQL | Persistent application data |
+| PostgreSQL 16 | Transactional database |
 | Prisma | Database access and transactions |
-| Redis | Caching and shared queue infrastructure |
-| BullMQ | Background booking expiration jobs |
-| Docker Compose | Local development environment |
+| Redis | Caching and queue storage |
+| BullMQ | Background booking expiration |
+| Docker Compose | Local development |
+| Swagger | API documentation |
+| Jest | Backend tests |
 
-## 3. Implemented Features
+### 2.1 Ticket Catalog and Inventory
 
-The following describes the current application implementation.
+- Supports VIP ($100), Front Row ($50), and GA ($10).
+- A single booking can include multiple categories and quantities.
+- Each booking item stores the price at the time of booking.
+- The API returns the available quantity for each category.
+- PostgreSQL holds the real inventory numbers.
 
-### Ticket Availability
+### 2.2 Idempotent Booking Requests
 
-- The application provides three ticket categories: VIP, Front Row, and GA.
-- Each category has a configured price and inventory.
-- The ticket API returns the available ticket information.
-- Users can select ticket quantities and submit a booking.
+The booking API reads an `Idempotency-Key` from the request header. This makes it safe for clients to retry a request.
 
-### Booking Creation
+**How it works:**
 
-The booking process is handled by the backend.
+1. The client generates a unique key for each booking attempt.
+2. The backend hashes the booking payload.
+3. Before doing any work, the backend checks whether the key has been used before.
+4. If the key exists and the payload matches, the stored result is returned.
+5. If the key exists but the payload is different, the request is rejected.
+6. If the key is new, the booking is processed and the result is stored.
 
-When a user submits a booking:
+**What this covers:**
 
-1. The backend receives the requested ticket categories and quantities.
-2. It calculates a request hash using the user ID and requested ticket items.
-3. It checks the idempotency key to determine whether the request has already been processed.
-4. It checks the requested ticket inventory.
-5. It reserves the requested inventory within a PostgreSQL transaction.
-6. It creates a pending booking with its ticket item and price snapshots.
-7. It creates a pending payment record.
-8. It schedules a booking expiration job.
-9. It completes the idempotency record and returns the booking information.
+- A client retry does not create a duplicate booking.
+- After a network timeout, the client can retry with the same key.
+- Reusing a key with a different payload is rejected.
+- Concurrent requests with the same key cannot each create their own booking.
 
-The booking stores the ticket price at the time of purchase. This means a later ticket price change does not change the amount of an existing booking.
+### 2.3 Overbooking and Double-Booking Protection
 
-### Preventing Double-Booking and Overbooking
+Inventory is protected with PostgreSQL transactions and atomic updates.
 
-The application uses PostgreSQL transactions and inventory reservation logic to protect ticket availability.
+**How it works:**
 
-The inventory reservation must be performed as an atomic database operation. This ensures that concurrent requests cannot reserve the same remaining tickets.
+1. The backend opens a PostgreSQL transaction.
+2. For each requested category, it runs an atomic update that lowers the inventory count.
+3. Each update only goes through if enough tickets are left.
+4. PostgreSQL makes conflicting updates to the same inventory row run one after another.
+5. If every category has enough tickets, the booking, booking items, and payment records are created.
+6. If any category does not have enough, the whole transaction is rolled back.
 
-For example, if only one VIP ticket is available and two users try to book it at the same time, only one reservation should succeed. The other request should receive an appropriate conflict response.
+**Example:**
 
-The reservation and booking creation are handled within a database transaction. If the booking operation fails, the database transaction rolls back the inventory changes.
+Say one VIP ticket is left and two users try to book it at the same moment. Only one request gets it. The other gets an insufficient inventory response.
 
-This makes PostgreSQL the authoritative source for ticket inventory. Redis caching is not used to make the final reservation decision.
+Redis is not used to decide who gets the last tickets. PostgreSQL is the source of truth.
 
-### Idempotency
+### 2.4 Simulated Payment
 
-The booking API supports idempotency through the `Idempotency-Key` request header.
+- There is no real payment gateway. Payments are simulated.
+- A pending payment record is created when the booking is made.
+- You can simulate a payment success or a failure.
+- Booking and payment statuses are updated to match the result.
+- Confirming the same payment more than once is handled safely.
+- No real money is charged.
 
-This protects against duplicate bookings when:
+### 2.5 Automatic Booking Expiration
 
-- A user submits the same booking more than once.
-- A network request times out after the server has processed it.
-- The frontend retries a request because it did not receive a response.
+- Every booking is created with an expiration time.
+- BullMQ delayed jobs handle the expiration.
+- Only bookings that are still pending can expire.
+- When a booking expires, its reserved inventory is released.
+- A delayed job cannot expire a booking that was already confirmed.
 
-The backend stores the idempotency key and a hash of the booking request.
+**Booking lifecycle:**
 
-- Reusing the same key with the same request returns the existing booking when available.
-- Reusing the same key with a different request is rejected.
-- A request that is already being processed is not processed as a separate booking.
+1. A user creates a booking and the inventory is reserved.
+2. A pending booking is created with an expiration time.
+3. A BullMQ delayed job is scheduled.
+4. If payment succeeds before the booking expires, the booking is confirmed.
+5. If the booking is still pending when the job runs, it is expired and the inventory is released.
 
-The frontend should reuse the same idempotency key when retrying the same booking operation.
+The expiration worker checks the booking's current status before it releases anything.
 
-### Simulated Payment
+### 2.6 Redis Caching and Background Processing
 
-The application uses a simulated payment provider rather than a real payment gateway, as required by the assignment.
+Redis does two things here:
 
-The payment flow is designed around payment and booking statuses.
+- **Caching:** A dedicated cache module cuts down repeated database reads for data that is safe to cache.
+- **Background jobs:** BullMQ uses Redis to schedule and run the delayed expiration jobs.
 
-- A payment is created with a pending status when a booking is created.
-- A successful simulated payment confirms the payment and booking.
-- A failed or cancelled payment must not leave the booking in a confirmed state.
-- Payment confirmation is idempotent, so repeating an already successful confirmation does not create another payment.
+PostgreSQL stays the authority for inventory and booking decisions.
 
-The payment record stores the provider, reference, amount, currency, and payment status.
+### 2.7 Database Connection Pooling
 
-No real money is charged, and no external payment provider is integrated.
+- Uses Prisma's `PrismaPg` adapter.
+- Allows at most 10 database connections per API process.
+- Has a connection timeout of 2 seconds.
+- Closes idle connections after 30 seconds.
+- Reuses connections instead of opening new ones each time.
 
-### Booking Expiration
+The limit of 10 applies to each API process. When you scale to more API instances, multiply by the instance count to see the total number of connections.
 
-A booking is not intended to hold ticket inventory indefinitely.
+## 3. Production Recommendations
 
-When a booking is created:
+Right now the project runs as a single-node development setup. Everything in this section is a proposed AWS architecture. None of it is deployed.
 
-- It starts with a pending status.
-- An expiration time is calculated using the configured booking expiration duration.
-- A delayed BullMQ job is scheduled using that expiration time.
-- The job identifies the booking that needs to be expired.
+The sizing below is a starting point for load testing against the assumed 50,000 peak concurrent users. It is not a verified capacity estimate.
 
-When the expiration job runs, the backend should check the booking's current status before changing it. Only a booking that is still pending should be expired and have its reserved inventory released.
+### 3.1 Frontend and CDN
 
-A confirmed booking must not be expired or have its inventory released by an old expiration job.
+**Recommended resources:**
 
-After inventory is successfully released, those tickets become available for other users.
+- **Amazon CloudFront:** Global CDN for the frontend.
+- **Amazon S3:** Static assets and images.
+- **Amazon Route 53:** DNS.
+- **AWS Certificate Manager:** HTTPS certificates.
 
-The expiration duration is controlled by the `BOOKING_EXPIRATION_MINUTES` configuration.
+If you use Next.js server-side rendering, deploy the Next.js app separately on ECS Fargate or AWS Amplify Hosting, with CloudFront in front of it.
 
-### Redis and Caching
+**Caching strategy:**
 
-The application includes a Redis-backed cache module.
+- Cache versioned JavaScript, CSS, fonts, and images for one year with immutable cache headers.
+- Cache public static assets at CloudFront edge locations.
+- Use short TTLs for public event catalog data where it makes sense.
+- Do not publicly cache personalized or booking-related responses.
+- Do not treat CDN-cached availability as the final answer when booking.
 
-Redis is used for caching supported booking read operations, reducing repeated database reads.
+### 3.2 Load Balancer and API Instances
 
-The booking read operations use cache keys based on booking IDs or listing parameters such as page, limit, and status.
+**Recommended resources:**
 
-Redis is also used by BullMQ for background job processing.
+- **Application Load Balancer (ALB):** Distributes HTTP/HTTPS traffic.
+- **Amazon ECS with AWS Fargate:** Runs the NestJS API.
+- **Amazon ECR:** Stores the API container images.
+- **AWS Auto Scaling:** Scales API instances based on traffic and resource use.
 
-**Important:** Cached booking information is not the source of truth for booking or inventory state. PostgreSQL remains authoritative.
+**Initial configuration:**
 
-Cache entries should be invalidated or refreshed when booking or payment state changes to avoid returning stale information.
+| Resource | Initial Recommendation |
+|---|---|
+| Load balancer | 1 Application Load Balancer |
+| Availability Zones | 3 |
+| API instances | 6 Fargate tasks |
+| Tasks per AZ | 2 |
+| CPU per API task | 1 vCPU |
+| Memory per API task | 2 GB |
+| Minimum tasks | 6 |
+| Maximum tasks | 30 |
+| Scaling | CPU, memory, and request load |
 
-### Database Transactions
+Spread the API instances across three Availability Zones.
 
-Prisma transactions are used for operations that need to maintain consistency across related database changes.
+Use ALB health checks to take unhealthy instances out of rotation, and configure ECS auto scaling to add tasks during traffic spikes.
 
-For example, booking creation involves inventory reservation, booking creation, payment creation, and idempotency record updates.
+Six tasks is just a baseline. The real number should come from realistic load testing.
 
-Payment confirmation and cancellation also use database transactions to keep related status changes and inventory operations consistent.
+### 3.3 PostgreSQL Database
 
-### Database Connection Pooling
+**Recommended resources:**
 
-The PostgreSQL adapter is configured with connection pool settings.
+- **Amazon RDS for PostgreSQL:** Managed transactional database.
+- **Multi-AZ deployment:** High availability with automatic failover.
+- **RDS Proxy:** Connection pooling and management.
+- **Read replicas:** For read-heavy queries.
 
-The pool reuses database connections instead of opening a new connection for every request.
+**Initial configuration:**
 
-The configured maximum pool size applies to each API process. If the application runs multiple API instances, the total possible database connections must be considered when configuring the database.
+| Resource | Recommendation |
+|---|---|
+| Primary database | 1 RDS PostgreSQL instance |
+| Standby | 1 Multi-AZ standby |
+| Read replicas | 2 |
+| Initial instance class | db.r7g.2xlarge |
+| Storage | gp3 SSD |
+| Storage capacity | Start at 500 GB, then monitor and scale |
+| Connection management | RDS Proxy |
 
-## 4. Local Development Setup
+**Read/write strategy:**
 
-The project provides Docker Compose configurations for development and production-style container builds.
+- **Primary database:** All writes that matter for bookings: booking creation, inventory reservation, payment updates, and expiration.
+- **Read replica 1:** Event catalog and other read-heavy queries.
+- **Read replica 2:** Reporting and other read-heavy work.
 
-The current development setup runs:
+Availability data can come from Redis or the primary database, depending on how strict the consistency needs to be. Read replicas can return stale data because of replication lag.
 
-- NestJS API
-- PostgreSQL 16
-- Redis 7
+Every final inventory reservation decision must happen on the primary database.
 
-This is a local development environment, not a production high-availability deployment.
+Do not spread inventory writes across separate writable databases unless you have a proper plan for keeping them consistent.
+
+### 3.4 Redis and Background Workers
+
+**Recommended resources:**
+
+- **Amazon ElastiCache for Redis:** Managed Redis.
+- Separate Redis deployments for caching and BullMQ queues as traffic grows.
+- **Amazon ECS Fargate:** Runs the BullMQ workers separately from the API instances.
+
+**Initial worker configuration:**
+
+| Resource | Initial Recommendation |
+|---|---|
+| Cache Redis | 1 primary with 1 replica |
+| Queue Redis | 1 primary with 1 replica |
+| BullMQ workers | 2 ECS tasks |
+| Worker CPU | 1 vCPU |
+| Worker memory | 2 GB |
+
+Scale workers based on queue depth and how long jobs take to process.
+
+To make expiration scheduling more reliable, use durable job scheduling, retries, idempotent workers, and the transactional outbox pattern.
+
+### 3.5 Global Traffic and Availability
+
+**Recommended resources:**
+
+- **Amazon CloudFront:** Global content delivery.
+- **AWS Global Accelerator:** Better network routing to the application endpoints.
+- **Amazon Route 53:** DNS routing and health checks.
+- **Multi-AZ ECS and RDS:** Keeps the app running through infrastructure failures.
+
+Start with one authoritative application and database region, and serve static content globally.
+
+If you move to multiple regions later, you will need a clear plan for which region owns which inventory. Inventory writes still have to stay consistent.
+
+### 3.6 Security and Monitoring
+
+**Recommended resources:**
+
+- **AWS WAF:** Protects public endpoints.
+- **AWS Secrets Manager:** Stores application and database credentials.
+- **AWS IAM:** Least-privilege permissions for services.
+- **Amazon CloudWatch:** Logs, metrics, alarms, and dashboards.
+- **AWS X-Ray / OpenTelemetry:** Distributed request tracing.
+
+Things to monitor:
+
+- API p95 and p99 latency.
+- Booking success and failure rates.
+- Database CPU, connections, and lock contention.
+- Redis memory and CPU usage.
+- BullMQ queue depth and failed jobs.
+- Booking expiration delays.
+- Availability and application error rates.
+
+### 3.7 Backups and Disaster Recovery
+
+**Recommended resources:**
+
+- Amazon RDS automated backups and point-in-time recovery.
+- Amazon S3 for extra backup storage.
+- AWS Backup for central backup policies.
+
+Set recovery point objectives (RPO) and recovery time objectives (RTO), and test restores and disaster recovery regularly.
+
+### 3.8 Meeting the Non-Functional Requirements
+
+**99.99% availability**
+
+99.99% allows about 52.6 minutes of downtime per year.
+
+The proposed architecture aims for this with:
+
+- Multiple API instances across three Availability Zones.
+- ALB health checks and automatic traffic distribution.
+- RDS Multi-AZ failover.
+- Redis replication and a recovery plan.
+- Background workers that run independently.
+- Central monitoring and alerting.
+- Automated backups and tested recovery procedures.
+
+The current local setup does not reach this target, and it is not measured.
+
+**1,000,000 DAU and 50,000 peak concurrent users**
+
+The scaling plan is:
+
+- Scale ECS API instances horizontally.
+- Use CloudFront for global static asset delivery.
+- Use Redis for reads that can be cached.
+- Use PostgreSQL read replicas for read-heavy work that can tolerate it.
+- Send everything that changes inventory to the primary database.
+- Run BullMQ workers independently.
+- Use RDS Proxy and controlled connection pooling.
+- Run load tests to confirm capacity and find bottlenecks.
+
+The instance counts are starting assumptions, not proven capacity.
+
+**Booking API p95 below 500ms**
+
+Things that should help:
+
+- Keep PostgreSQL transactions short.
+- Use atomic inventory updates.
+- Add the right database indexes.
+- Use connection pooling.
+- Keep the API and database in the same region.
+- Move non-critical work to background workers.
+- Cache reads where it is safe.
+- Watch for lock contention and long transactions.
+
+The 500ms target has to be checked with load tests that simulate realistic concurrent booking traffic.
+
+## 4. How to Run the Project
 
 ### Prerequisites
 
 - Docker
 - Docker Compose
-- Node.js and pnpm if running commands locally
+- Git
+- Make
 
-### Environment Configuration
-
-Create an environment file from the example:
+### 4.1 Clone the Repositories
 
 ```bash
+git clone <frontend-repository-url>
+git clone <backend-repository-url>
+```
+
+### 4.2 Configure Backend Environment
+
+Go to the backend folder:
+
+```bash
+cd ticket-booking-api
 cp .env.example .env
 ```
 
-Update the environment variables as required.
+Then fill in the environment variables in `.env`.
 
-### Start the Application
-
-Use the Makefile commands:
+### 4.3 Start Backend Services
 
 ```bash
 make up
 ```
 
-### Useful Commands
+### 4.4 Run Database Migrations
 
 ```bash
-make down
-make up
-make build
-make api-logs
-make db-logs
 make migrate
+```
+
+### 4.5 Seed the Database
+
+```bash
 make seed
+```
+
+### 4.6 Generate Prisma Client
+
+```bash
 make prisma-generate
 ```
 
-Check the Makefile for the complete list of available commands.
+### 4.7 Start the Frontend
 
-## 5. Production Recommendations
+In a new terminal:
 
-The current application is a single-region local development setup. The following are recommendations for deploying and scaling it in production.
+```bash
+cd ticket-booking-ui
+cp .env.example .env
+```
 
-These are proposed infrastructure and reliability improvements, not infrastructure already deployed by this repository.
+```bash
+cd ticket-booking-ui
+docker compose up -d
+```
 
-### Application Deployment and Load Balancing
+### 4.8 Useful Commands
 
-I recommend deploying the NestJS API on AWS EC2 instances inside an Auto Scaling Group.
+**Backend:**
 
-A possible setup:
+| Command | Description |
+|---|---|
+| `make up` | Start development services |
+| `make down` | Stop development services |
+| `make build` | Build the application |
+| `make migrate` | Run database migrations |
+| `make seed` | Seed the database |
+| `make prisma-generate` | Generate the Prisma client |
+| `make api-logs` | View API logs |
+| `make db-logs` | View database logs |
 
-- Run multiple API instances across at least two Availability Zones.
-- Place an AWS Application Load Balancer (ALB) in front of the instances.
-- Use health checks so unhealthy instances stop receiving traffic.
-- Automatically add or remove instances based on traffic and resource usage.
+**Frontend:**
 
-The ALB distributes incoming requests across healthy API instances.
+| Command | Description |
+|---|---|
+| `docker compose build` | Build FE |
+| `docker compose up -d` | Start the development server |
 
-For an initial load-testing environment, I would consider:
+Check each Makefile for what the commands actually run.
 
-- EC2 instance type: `m7i.xlarge` (4 vCPU, 16 GiB RAM).
-- Minimum instances: 2.
-- Desired instances: 2.
-- Initial maximum: 10.
+---
 
-These are starting values for testing, not guaranteed capacity estimates. Actual instance sizing and Auto Scaling thresholds should be determined through load testing.
-
-### Database
-
-I recommend Amazon RDS for PostgreSQL with Multi-AZ deployment.
-
-This provides a managed database with high availability and automated failover capabilities.
-
-For scaling:
-
-- Keep inventory reservations and consistency-sensitive writes on the primary database.
-- Add read replicas for suitable read-heavy operations.
-- Avoid using read replicas for decisions that require the latest inventory state because replication lag can return stale data.
-- Configure database connection pools carefully across all API instances.
-- Consider PgBouncer or another connection-pooling solution if connection management becomes a bottleneck.
-
-The database must remain the authoritative source for inventory and booking state.
-
-### Redis
-
-I recommend Amazon ElastiCache for Redis in production.
-
-Redis can support:
-
-- Application caching.
-- BullMQ background jobs.
-- Shared rate-limiting counters.
-- Other short-lived application data.
-
-At higher scale, I would consider separating cache workloads from queue workloads so that heavy caching traffic does not affect background job processing.
-
-For reliable booking expiration, I would also consider a transactional outbox pattern. Booking creation and an outbox event would be stored in the same PostgreSQL transaction, and a background publisher would deliver the event to Redis/BullMQ. This reduces the risk of a database booking being created while its expiration job is not successfully scheduled.
-
-### CDN and Static Content Delivery
-
-I recommend Amazon CloudFront in front of the frontend's static assets.
-
-CloudFront can cache and distribute:
-
-- JavaScript bundles.
-- CSS files.
-- Fonts.
-- Images.
-- Other static frontend assets.
-
-Public event information can also be cached where appropriate.
-
-However, I would not cache user-specific booking or payment information in the CDN. Ticket availability shown in the UI may be slightly stale, but the backend must always verify current inventory before confirming a reservation.
-
-### Rate Limiting and Traffic Protection
-
-I recommend using AWS WAF rate-based rules in front of the Application Load Balancer.
-
-At the application level, NestJS rate limiting should use Redis as a shared store.
-
-This is important because multiple API instances must share rate-limit counters. An in-memory counter on each instance would allow requests to bypass the intended limit by reaching different instances.
-
-Rate limits should be applied to sensitive endpoints, especially booking creation and payment operations.
-
-### Background Processing
-
-BullMQ is suitable for the current booking expiration workflow.
-
-It allows expiration jobs to run outside the normal HTTP request lifecycle.
-
-In production, I recommend running background workers separately from API instances so that job processing does not compete unnecessarily with API request handling.
-
-For more complex long-running workflows, a workflow engine could be considered later. It is not necessary for the current booking expiration requirement.
-
-### Monitoring and Logging
-
-I recommend using Amazon CloudWatch for:
-
-- API logs.
-- CPU and memory metrics.
-- Database metrics.
-- Redis metrics.
-- ALB request counts and latency.
-- Error rates.
-- Background job failures.
-- Application health checks.
-
-Alerts should be configured for high error rates, elevated latency, database connection exhaustion, Redis issues, and failed or delayed expiration jobs.
-
-Distributed tracing can also be introduced to follow requests across the API, database, and background workers.
-
-## 6. Scalability and Performance Considerations
-
-### 50,000 Concurrent Users
-
-50,000 concurrent users does not necessarily mean 50,000 requests per second.
-
-The actual infrastructure requirement depends on user behavior, request frequency, booking traffic, and the amount of work performed by each request.
-
-I recommend using load testing to determine:
-
-- Requests per second.
-- API CPU and memory usage.
-- Database connection usage.
-- Database query latency.
-- Redis throughput.
-- Booking API p95 latency.
-- Error rates under concurrent booking attempts.
-
-The results should guide EC2 instance sizing, Auto Scaling policies, database capacity, and connection pool configuration.
-
-### Booking API p95 Under 500 ms
-
-The target is for 95% of booking requests to complete within 500 ms.
-
-To work toward this target:
-
-- Keep booking transactions short.
-- Use appropriate database indexes.
-- Use atomic inventory reservation operations.
-- Configure connection pooling.
-- Avoid unnecessary database queries.
-- Keep external payment processing out of the database transaction.
-- Move expiration and other background work to workers.
-- Monitor p95 latency under realistic concurrent load.
-
-The current local setup has not been presented as a benchmark proving this target. It should be verified through load testing in a production-like environment.
-
-### 99.99% Availability
-
-A 99.99% availability target requires redundant infrastructure and operational monitoring.
-
-For production, I recommend:
-
-- Multiple API instances across Availability Zones.
-- An Application Load Balancer with health checks.
-- Multi-AZ PostgreSQL.
-- Managed Redis with an appropriate availability configuration.
-- Automated database backups and recovery procedures.
-- Monitoring, alerting, and operational runbooks.
-
-The current single-node local setup does not provide 99.99% availability.
-
-## 7. Global User Support
-
-The application supports users from different countries at the application level and uses USD as the single currency.
-
-For production, CloudFront can improve frontend delivery latency for users around the world.
-
-The initial production recommendation is a single authoritative database region with Multi-AZ availability.
-
-I would not immediately introduce multi-region writes for ticket inventory. Inventory is a consistency-sensitive resource, and allowing multiple regions to independently reserve the same inventory can create overselling problems.
-
-If multi-region deployment becomes necessary, the inventory reservation design must ensure a single authoritative writer or use a carefully designed global consistency mechanism.
-
-## 8. Current Implementation vs. Production Recommendations
-
-| Area | Current Implementation | Production Recommendation |
-|---|---|---|
-| Backend | NestJS API | Multiple API instances with Auto Scaling |
-| Database | PostgreSQL in Docker | Amazon RDS PostgreSQL Multi-AZ |
-| ORM | Prisma | Continue using Prisma |
-| Cache | Redis-backed cache module | Amazon ElastiCache for Redis |
-| Background jobs | BullMQ with Redis | Separate worker deployment |
-| Load balancing | Not included in local setup | AWS Application Load Balancer |
-| Static content | Served by the application setup | Amazon CloudFront |
-| Rate limiting | Application-level protection can be extended | AWS WAF and shared Redis-backed limits |
-| Monitoring | Local development logs | CloudWatch, alarms, and tracing |
-| Availability | Single-node development setup | Multi-AZ redundant infrastructure |
-| Global delivery | USD and globally accessible application design | CloudFront and a carefully designed regional strategy |
-| Reliability | Database transactions and idempotency | Transactional outbox, recovery procedures, and load testing |
-
-## 9. Design Priorities
-
-The most important design priority is protecting ticket inventory and booking consistency.
-
-The system should never rely on frontend availability data or cached values to decide whether a ticket can be reserved.
-
-PostgreSQL is the source of truth for inventory, booking, and payment state. Idempotency protects booking retries, transactions protect related database changes, and background jobs handle booking expiration.
-
-For production, I would first strengthen deployment redundancy, monitoring, queue reliability, and load testing before introducing more complex multi-region infrastructure.
-
+**Implementation scope:** The app covers the core booking flow, inventory consistency, idempotency, simulated payments, and automatic expiration. The high-availability setup, global infrastructure, and large-scale capacity described above are recommendations only. They have not been deployed or load-tested.
