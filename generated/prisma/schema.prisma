@@ -1,0 +1,91 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TicketTier {
+  VIP
+  FRONT_ROW
+  GA
+}
+
+enum BookingStatus {
+  CONFIRMED
+}
+
+enum IdempotencyStatus {
+  PROCESSING
+  COMPLETED
+}
+
+model Event {
+  id          String            @id @default(uuid()) @db.Uuid
+  name        String
+  description String            @db.Text
+  venue       String
+  startsAt    DateTime
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  inventory   TicketInventory[]
+  bookings    Booking[]
+
+  @@index([startsAt])
+}
+
+model TicketInventory {
+  id         String     @id @default(uuid()) @db.Uuid
+  eventId    String     @db.Uuid
+  tier       TicketTier
+  priceCents Int
+  total      BigInt
+  available  BigInt
+  event      Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, tier])
+  @@index([eventId])
+}
+
+model Booking {
+  id               String          @id @default(uuid()) @db.Uuid
+  eventId          String          @db.Uuid
+  userId           String
+  status           BookingStatus   @default(CONFIRMED)
+  currency         String          @default("USD") @db.Char(3)
+  totalCents       Int
+  paymentReference String          @unique
+  createdAt        DateTime        @default(now())
+  event            Event           @relation(fields: [eventId], references: [id])
+  items            BookingItem[]
+  idempotency      IdempotencyKey?
+
+  @@index([userId, createdAt])
+  @@index([eventId, createdAt])
+}
+
+model BookingItem {
+  id             String     @id @default(uuid()) @db.Uuid
+  bookingId      String     @db.Uuid
+  tier           TicketTier
+  quantity       Int
+  unitPriceCents Int
+  lineTotalCents Int
+  booking        Booking    @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+}
+
+model IdempotencyKey {
+  id          String            @id @default(uuid()) @db.Uuid
+  key         String            @unique
+  requestHash String
+  status      IdempotencyStatus @default(PROCESSING)
+  bookingId   String?           @unique @db.Uuid
+  createdAt   DateTime          @default(now())
+  booking     Booking?          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+}
